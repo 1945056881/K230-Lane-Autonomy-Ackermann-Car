@@ -1,11 +1,11 @@
-# K230 车道巡线 —— 阿克曼小车纯视觉自主行驶
+# K230 车道巡线 —— 阿克曼小车纯视觉巡线
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-K230%20CanMV-blue)
 
 基于 **CanMV K230** 的纯视觉车道巡线程序，驱动**阿克曼结构小车**（MSPM0 下位机执行）。
 
-K230 摄像头固定在车头，完成 IPM 俯视图标定后，纯视觉识别白底黑线双车道（中间虚线 + 两侧实线），输出车道中心线，通过 UART 向 MSPM0 发送舵角/速度控制帧，实现**车道居中巡线**和**未来路线标记**（基于阿克曼几何预测并标记最优转向轨迹）。
+K230 摄像头固定在车头，完成 IPM 俯视图标定后，纯视觉识别白底黑线车道边界，输出车道中心线，通过 UART 向 MSPM0 发送舵角/速度控制帧，实现**车道居中巡线**与**未来路线标记**。
 
 > **不依赖任何巡线传感器**——转向控制完全由摄像头视觉计算得出。
 
@@ -17,8 +17,7 @@ K230 摄像头固定在车头，完成 IPM 俯视图标定后，纯视觉识别�
 
 1. **转向标定表**：`birdview_k230.py` 顶部的 `STEERING_PWM_CURVATURE` 是**实测标定数据**（PWM 脉宽 → 实际曲率 1/cm）。每辆车的转向舵机、连杆长度、阿克曼几何都不同，**换车架必须重新实测标定**，程序不会自动学习。
 2. **标定方法**：架空前轮，给转向舵机发送不同 PWM 脉宽，用角度尺/量角器实测对应的前轮转角（或转弯半径→曲率），把测量结果填入 `STEERING_PWM_CURVATURE` 表。
-3. **路口固定舵角**：`lane_autonomy_k230.py` 中 `INTERSECTION_LEFT_ANGLE` / `INTERSECTION_RIGHT_ANGLE` 为示例参数（该路口状态机尚未实现，见[功能](#功能)）。
-4. **舵角范围约定**：控制帧舵角 63 = 左 27°、90 = 直行、117 = 右 27°，与转向标定表一致（`clamp_servo_angle` 限幅）。
+3. **舵角范围约定**：舵角 63 = 左 27°、90 = 直行、117 = 右 27°，与转向标定表一致（`clamp_servo_angle` 限幅）。
 
 **在完成转向标定之前，请架空车轮测试，不要让驱动轮接触地面。**
 
@@ -41,24 +40,17 @@ K230 摄像头固定在车头，完成 IPM 俯视图标定后，纯视觉识别�
 
 | 文件 | 说明 |
 | --- | --- |
-| `lane_autonomy_k230.py` | **主程序**：双车道自主行驶（居中、路口、超车、障碍物） |
-| `lane_follow_k230.py` | 基础车道巡线（仅车道居中，不含路口/超车） |
-| `birdview_k230.py` | 俯视图（IPM）四点标定 + 转向标定表 + 阿克曼轨迹预测；同时是主程序的依赖模块 |
-| `LANE_AUTONOMY_README.md` / `LANE_FOLLOW_README.md` | 各自的详细调参文档 |
+| `lane_follow_k230.py` | **主程序**：车道巡线（车道居中） |
+| `birdview_k230.py` | 俯视图（IPM）标定 + 转向标定表 + 未来路线标记（依赖模块，必须配套） |
 
-三个 `.py` 需要放在 K230 的同一目录（`lane_autonomy_k230.py` / `lane_follow_k230.py` 都 `import birdview_k230`）。
+两个 `.py` 需要放在 K230 的同一目录（`lane_follow_k230.py` 通过 `import birdview_k230 as base` 使用其中的标定与几何计算）。
 
 ## 功能
 
-**已实现：**
-
-- **车道巡线**：白底黑线赛道识别，左右边界实线/虚线自动分类，默认沿右车道中心行驶；
-- **未来路线标记**：基于阿克曼几何绘制左 27°~右 27° 候选转向轨迹（`birdview_k230.py`），自动选中与车道中心线最接近的一条标记为未来行驶路线，用于预判与避线；
-- K230 控制帧带 XOR 校验，MSPM0 超过 0.6 秒收不到有效帧会停车（通信安全）。
-
-**未实现（勿依赖）：**
-
-- `lane_autonomy_k230.py` 中的路口转向、虚线超车、障碍物检测等状态机代码**尚未实现/未验证**，请以基础车道巡线（`lane_follow_k230.py`）为准，不要直接使用这些状态机功能。
+- **车道巡线**：白底黑线车道识别，支持左虚线+右实线、左右双实线、左实线+右虚线；
+- **车道居中**：虚线缺口处通过另一条边界和 `LANE_WIDTH_CM` 推算车道中心；
+- **未来路线标记**：基于阿克曼几何绘制左 27°~右 27° 候选转向轨迹，自动选中与车道中心线最接近的一条标记为未来行驶路线；
+- **安全策略**：左右边界连续丢失 6 帧后停止电机；控制帧带 XOR 校验，MSPM0 超过 0.6 秒收不到有效帧会停车。
 
 ## 接线与固件
 
@@ -88,29 +80,28 @@ AA  angle  speed  flags  checksum
 1. **完成阿克曼转向标定**（见上文"重要"一节），把实测结果填入 `STEERING_PWM_CURVATURE`。
 2. 把车架空，先不要让驱动轮接触地面。
 3. 在 `birdview_k230.py` 中把 `CALIBRATION_MODE` 改为 `True`，调整 `SRC_*` 四点，使俯视图里的纵向胶带接近平行；然后改回 `False`。
-4. 实测相邻车道边界距离，填写 `lane_autonomy_k230.py` 的 `LANE_WIDTH_CM`。
-5. 三个 `.py` 一起放到 K230，运行后确认日志中：中间虚线侧显示 `dashed`、外侧实线显示 `solid`、正常车道 `conf > 0.45`。
-6. 先以 `FOLLOW_SPEED_PERCENT = 15` 低速落地测试，再逐步提高。
+4. 实测相邻车道边界距离，填写 `lane_follow_k230.py` 的 `LANE_WIDTH_CM`。
+5. 两个 `.py` 一起放到 K230，运行后确认日志中：中间虚线侧显示 `dashed`、外侧实线显示 `solid`、正常车道 `conf > 0.45`。
+6. 先以 `DRIVE_SPEED_PERCENT = 15` 低速落地测试，确认转向方向正确，再逐步提高。
 
 ## 主要调参
 
-| 参数 | 说明 |
-| --- | --- |
-| `LANE_WIDTH_CM` | 最重要的几何参数（车道实际宽度） |
-| `BLACK_LINE_MAX_GRAY` | 胶带二值化阈值 |
-| `SOLID_MIN_COVERAGE` / `DASHED_*_COVERAGE` | 实线/虚线判定 |
-| `FOLLOW_SPEED_PERCENT` | 巡线速度（0~70） |
-| `SHOW_TARGET_LINE` | 是否绘制目标轨迹标记 |
-
-轨迹预测参数位于 `birdview_k230.py`（`TRAJECTORY_*`、`STEERING_PWM_CURVATURE`）。
-
-> 参数会随速度、摄像头位置和场地尺寸改变，必须在实际赛道上低速标定。
+| 参数 | 位置 | 说明 |
+| --- | --- | --- |
+| `STEERING_PWM_CURVATURE` | `birdview_k230.py` | **转向标定表（换车必标定）** |
+| `SRC_*` 四点 | `birdview_k230.py` | IPM 俯视图标定 |
+| `LANE_WIDTH_CM` | `lane_follow_k230.py` | 最重要的几何参数（车道实际宽度） |
+| `BLACK_LINE_MAX_GRAY` | `lane_follow_k230.py` | 胶带二值化阈值 |
+| `LANE_WHITE_TRACK` | `birdview_k230.py` | 白底黑线 / 黑底白线切换 |
+| `DRIVE_SPEED_PERCENT` | `lane_follow_k230.py` | 巡线速度（0~70） |
+| `TRAJECTORY_*` | `birdview_k230.py` | 未来路线标记的轨迹绘制参数 |
 
 ## 已知限制
 
 - **转向标定是硬前提**：`STEERING_PWM_CURVATURE` 是实测表，换车架/舵机必须重新标定；
 - 摄像头安装位置或高度改变后，需重新做 IPM 四点标定和 `LANE_WIDTH_CM` 测量；
-- 车道边界连续丢失 6 帧后停止电机（安全策略）。
+- 车道边界连续丢失 6 帧后停止电机（安全策略）；
+- 本仓库只实现车道巡线，不包含路口、超车、障碍物等高级驾驶功能。
 
 ## 协议与致谢
 

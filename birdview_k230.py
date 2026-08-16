@@ -120,6 +120,36 @@ LANE_SIDE_SEARCH_MARGIN = 2
 LANE_START_DISTANCE_CM = GROUND_NEAR_DISTANCE_CM
 LANE_EDGE_MEET_DISTANCE = 2
 LANE_MAX_STEPS_MULTIPLIER = 3
+# 虚线识别采用逐行扫描；原来的八邻域函数仍保留，其他功能不变。
+LANE_SCAN_STEP_ROWS = 2
+LANE_MARK_MIN_WIDTH_PX = 2
+LANE_MARK_MAX_WIDTH_PX = 20
+LANE_CENTER_EXCLUSION_PX = 5
+LANE_FOV_MARGIN_PX = 2
+LANE_TRACK_BASE_TOLERANCE_PX = 8
+LANE_TRACK_GAP_EXPAND_PX = 0.5
+LANE_TRACK_MAX_TOLERANCE_PX = 30
+LANE_TRACK_SLOPE_SAMPLES = 6
+LANE_MAX_DASH_GAP_CM = 20
+# 实线偶尔漏掉一个采样点不能立即判成虚线。
+LANE_DASH_MIN_GAP_ROWS = 5
+LANE_DASH_MIN_GAP_COUNT = 2
+LANE_DASH_SINGLE_LONG_GAP_ROWS = 12
+LANE_DASH_MIN_MARK_ROWS = 4
+LANE_MIN_OBSERVED_ROWS = 5
+# 实线必须覆盖足够长的可视距离，并且线段内部不能过于零碎。
+LANE_SOLID_MIN_SPAN_PERCENT = 60
+LANE_SOLID_MIN_COVERAGE_PERCENT = 70
+# 跨帧确认，避免一次反光或漏检导致实线/虚线状态跳变。
+LANE_TYPE_CONFIRM_FRAMES = 3
+LANE_TYPE_LOST_HOLD_FRAMES = 8
+LANE_SHOW_BOUNDARY_MARKS = True
+# 标注直接覆盖在识别到的边界上：虚线为黑色，实线为连续白色。
+LANE_DASHED_MARK_GRAY = 0
+LANE_SOLID_MARK_GRAY = 255
+LANE_BOUNDARY_MARK_HALF_WIDTH = 0
+LANE_DASH_DRAW_LENGTH_ROWS = 4
+LANE_DASH_DRAW_GAP_ROWS = 4
 LANE_SHOW_CENTER_LINE = True
 LANE_CENTER_LINE_GRAY = 127
 
@@ -137,7 +167,7 @@ SERVO_ANGLE_CENTER = 90
 SERVO_ANGLE_MAX = 117
 
 # 使用俯视图中心线进行前瞻控制；距离以车头/摄像头为参考。
-CONTROL_LOOKAHEAD_DISTANCE_CM = 35
+CONTROL_LOOKAHEAD_DISTANCE_CM = 20
 # ============================================================================
 
 
@@ -148,6 +178,31 @@ BIRD_H = int(BIRD_WORLD_DEPTH_CM * BIRD_PIXELS_PER_CM)
 LANE_BORDER_MIN = LANE_SIDE_SEARCH_MARGIN
 LANE_BORDER_MAX = BIRD_W - LANE_SIDE_SEARCH_MARGIN - 1
 LANE_MAX_STEPS = BIRD_H * LANE_MAX_STEPS_MULTIPLIER
+LANE_MAX_DASH_GAP_ROWS = max(
+    1, int(LANE_MAX_DASH_GAP_CM * BIRD_PIXELS_PER_CM))
+LANE_FAR_LEFT_X = (
+    (BIRD_WORLD_WIDTH_CM - GROUND_FAR_WIDTH_CM) *
+    BIRD_PIXELS_PER_CM / 2)
+LANE_FAR_RIGHT_X = (
+    (BIRD_WORLD_WIDTH_CM + GROUND_FAR_WIDTH_CM) *
+    BIRD_PIXELS_PER_CM / 2)
+LANE_NEAR_LEFT_X = (
+    (BIRD_WORLD_WIDTH_CM - GROUND_NEAR_WIDTH_CM) *
+    BIRD_PIXELS_PER_CM / 2)
+LANE_NEAR_RIGHT_X = (
+    (BIRD_WORLD_WIDTH_CM + GROUND_NEAR_WIDTH_CM) *
+    BIRD_PIXELS_PER_CM / 2)
+
+# 每项依次为：稳定类型、待确认类型、待确认帧数、连续丢失帧数。
+LANE_TYPE_STATES = {
+    "left": ["lost", None, 0, 0],
+    "right": ["lost", None, 0, 0],
+}
+# 每侧调试信息依次为：原始类型、覆盖率、有效缺口数、最长缺口、跨度。
+LANE_LAST_CLASSIFY_DEBUG = (
+    ("lost", 0, 0, 0, 0),
+    ("lost", 0, 0, 0, 0),
+)
 
 
 def clamp_servo_angle(angle):
@@ -370,32 +425,408 @@ def lane_trace_edges(img, left_start, right_start):
     return left_points, right_points, highest
 
 
+def lane_valid_x_bounds(y, top_y, bottom_y):
+    """返回俯视图当前行中真实摄像头地面区域的左右界限。"""
+    if bottom_y == top_y:
+        return LANE_BORDER_MIN, LANE_BORDER_MAX
+    ratio = (y - top_y) / (bottom_y - top_y)
+    if ratio < 0:
+        ratio = 0
+    elif ratio > 1:
+        ratio = 1
+    left = LANE_FAR_LEFT_X + ratio * (
+        LANE_NEAR_LEFT_X - LANE_FAR_LEFT_X)
+    right = LANE_FAR_RIGHT_X + ratio * (
+        LANE_NEAR_RIGHT_X - LANE_FAR_RIGHT_X)
+    return (
+        max(LANE_BORDER_MIN, int(round(left)) + LANE_FOV_MARGIN_PX),
+        min(LANE_BORDER_MAX, int(round(right)) - LANE_FOV_MARGIN_PX),
+    )
+
+
+def lane_find_mark_run(img, y, x_begin, x_end, target_x, prefer_right):
+    """在一行中寻找最佳标线游程，返回该游程的横向中点。"""
+    if x_begin > x_end:
+        return None
+
+    # 默认亮赛道/暗边界时找黑色；反色模式下找二值化后的白色标线。
+    mark_value = 0 if LANE_WHITE_TRACK else 255
+    best_center = None
+    best_score = None
+    x = x_begin
+    while x <= x_end:
+        if img.get_pixel(x, y) != mark_value:
+            x += 1
+            continue
+
+        run_begin = x
+        while x <= x_end and img.get_pixel(x, y) == mark_value:
+            x += 1
+        run_width = x - run_begin
+        if (run_width < LANE_MARK_MIN_WIDTH_PX or
+                run_width > LANE_MARK_MAX_WIDTH_PX):
+            continue
+
+        center = (run_begin + x - 1) // 2
+        if target_x is not None:
+            score = abs(center - target_x)
+        elif prefer_right:
+            score = -center
+        else:
+            score = center
+        if best_score is None or score < best_score:
+            best_score = score
+            best_center = center
+    return best_center
+
+
+def lane_history_prediction(history, y):
+    """利用最近几个真实边界点预测当前行横坐标。"""
+    if not history:
+        return None
+    last_y, last_x = history[-1]
+    if len(history) < 2:
+        return last_x
+    first_y, first_x = history[0]
+    if last_y == first_y:
+        return last_x
+    slope = (last_x - first_x) / (last_y - first_y)
+    return last_x + slope * (y - last_y)
+
+
+def lane_scan_boundary(img, top_y, bottom_y, is_left):
+    """从近端向远端逐行扫描一侧实线或虚线。"""
+    values = [None] * BIRD_H
+    observed = [False] * BIRD_H
+    history = []
+    missing_rows = 0
+    middle = BIRD_W // 2
+
+    for y in range(bottom_y, top_y - 1, -LANE_SCAN_STEP_ROWS):
+        valid_left, valid_right = lane_valid_x_bounds(
+            y, top_y, bottom_y)
+        if is_left:
+            x_begin = valid_left
+            x_end = min(
+                valid_right, middle - LANE_CENTER_EXCLUSION_PX)
+        else:
+            x_begin = max(
+                valid_left, middle + LANE_CENTER_EXCLUSION_PX)
+            x_end = valid_right
+
+        predicted_x = lane_history_prediction(history, y)
+        candidate = lane_find_mark_run(
+            img, y, x_begin, x_end, predicted_x, is_left)
+        if candidate is not None and predicted_x is not None:
+            tolerance = (
+                LANE_TRACK_BASE_TOLERANCE_PX +
+                missing_rows * LANE_TRACK_GAP_EXPAND_PX
+            )
+            tolerance = min(tolerance, LANE_TRACK_MAX_TOLERANCE_PX)
+            if abs(candidate - predicted_x) > tolerance:
+                candidate = None
+
+        if candidate is None:
+            missing_rows += LANE_SCAN_STEP_ROWS
+            if missing_rows > LANE_MAX_DASH_GAP_ROWS:
+                history = []
+            continue
+
+        values[y] = candidate
+        observed[y] = True
+        history.append((y, candidate))
+        if len(history) > LANE_TRACK_SLOPE_SAMPLES:
+            history.pop(0)
+        missing_rows = 0
+
+    return values, observed
+
+
+def lane_endpoint_slope(values, observed, anchor, direction,
+                        top_y, bottom_y):
+    """估计边界端点附近的 dx/dy，用于短距离外推。"""
+    other = anchor + direction
+    farthest = None
+    steps = 0
+    while (top_y <= other <= bottom_y and
+           steps < LANE_TRACK_SLOPE_SAMPLES):
+        if observed[other] and values[other] is not None:
+            farthest = other
+        other += direction
+        steps += 1
+    if farthest is None:
+        return 0.0
+    return ((values[farthest] - values[anchor]) /
+            (farthest - anchor))
+
+
+def lane_fill_short_gaps(values, observed, top_y, bottom_y):
+    """连接虚线内部空白，并有限外推画面首尾的短空白。"""
+    known = [
+        y for y in range(top_y, bottom_y + 1)
+        if observed[y] and values[y] is not None
+    ]
+    if not known:
+        return
+
+    previous = known[0]
+    for current in known[1:]:
+        gap = current - previous - 1
+        if 0 < gap <= LANE_MAX_DASH_GAP_ROWS:
+            x0 = values[previous]
+            x1 = values[current]
+            for y in range(previous + 1, current):
+                ratio = (y - previous) / (current - previous)
+                values[y] = int(round(x0 + ratio * (x1 - x0)))
+        previous = current
+
+    first = known[0]
+    first_slope = lane_endpoint_slope(
+        values, observed, first, 1, top_y, bottom_y)
+    for y in range(max(top_y, first - LANE_MAX_DASH_GAP_ROWS), first):
+        values[y] = int(round(
+            values[first] + first_slope * (y - first)))
+
+    last = known[-1]
+    last_slope = lane_endpoint_slope(
+        values, observed, last, -1, top_y, bottom_y)
+    last_y = min(bottom_y, last + LANE_MAX_DASH_GAP_ROWS)
+    for y in range(last + 1, last_y + 1):
+        values[y] = int(round(
+            values[last] + last_slope * (y - last)))
+
+    for y in range(top_y, bottom_y + 1):
+        if values[y] is not None:
+            values[y] = max(
+                LANE_BORDER_MIN, min(LANE_BORDER_MAX, values[y]))
+
+
+def lane_median(values):
+    """计算小列表的中位数，避免依赖完整版 numpy。"""
+    ordered = sorted(values)
+    count = len(ordered)
+    if count & 1:
+        return ordered[count // 2]
+    return (ordered[count // 2 - 1] + ordered[count // 2]) // 2
+
+
+def lane_classify_boundary(observed, top_y, bottom_y):
+    """分析一侧边界，返回类型和结构统计。
+
+    返回值依次为：
+      类型、观测覆盖率、有效内部缺口数、最长缺口、观测跨度。
+    只有被足够长标线段夹住的内部空白才算虚线缺口，画面顶部和底部
+    的空白不参与虚线判定。
+    """
+    observed_rows = [
+        y for y in range(top_y, bottom_y + 1) if observed[y]
+    ]
+    if len(observed_rows) < LANE_MIN_OBSERVED_ROWS:
+        return "lost", 0, 0, 0, 0
+
+    total_span = max(
+        1, bottom_y - top_y + LANE_SCAN_STEP_ROWS)
+    observed_span = max(
+        LANE_SCAN_STEP_ROWS,
+        observed_rows[-1] - observed_rows[0] + LANE_SCAN_STEP_ROWS,
+    )
+    span_percent = min(
+        100, int(round(observed_span * 100 / total_span)))
+    coverage_percent = min(
+        100,
+        int(round(
+            len(observed_rows) * LANE_SCAN_STEP_ROWS *
+            100 / observed_span)),
+    )
+
+    segments = []
+    segment_start = observed_rows[0]
+    segment_end = observed_rows[0]
+    for current in observed_rows[1:]:
+        if current - segment_end <= LANE_SCAN_STEP_ROWS:
+            segment_end = current
+        else:
+            segments.append((segment_start, segment_end))
+            segment_start = current
+            segment_end = current
+    segments.append((segment_start, segment_end))
+
+    # 只统计两边都具有足够长真实标线的内部缺口，排除孤立噪点。
+    gap_count = 0
+    longest_gap = 0
+    for index in range(len(segments) - 1):
+        left_segment = segments[index]
+        right_segment = segments[index + 1]
+        left_length = (
+            left_segment[1] - left_segment[0] +
+            LANE_SCAN_STEP_ROWS)
+        right_length = (
+            right_segment[1] - right_segment[0] +
+            LANE_SCAN_STEP_ROWS)
+        gap = (
+            right_segment[0] - left_segment[1] -
+            LANE_SCAN_STEP_ROWS)
+        if (gap >= LANE_DASH_MIN_GAP_ROWS and
+                left_length >= LANE_DASH_MIN_MARK_ROWS and
+                right_length >= LANE_DASH_MIN_MARK_ROWS):
+            gap_count += 1
+            if gap > longest_gap:
+                longest_gap = gap
+
+    if (gap_count >= LANE_DASH_MIN_GAP_COUNT or
+            longest_gap >= LANE_DASH_SINGLE_LONG_GAP_ROWS):
+        boundary_type = "dashed"
+    elif gap_count > 0:
+        # 只有一个较短缺口时证据不足，交给跨帧状态继续保持原类型。
+        boundary_type = "lost"
+    elif (span_percent >= LANE_SOLID_MIN_SPAN_PERCENT and
+          coverage_percent >= LANE_SOLID_MIN_COVERAGE_PERCENT):
+        boundary_type = "solid"
+    else:
+        boundary_type = "lost"
+
+    return (
+        boundary_type,
+        coverage_percent,
+        gap_count,
+        longest_gap,
+        span_percent,
+    )
+
+
+def lane_stabilize_boundary_type(side, raw_type):
+    """经过连续帧确认后更新一侧稳定类型。"""
+    state = LANE_TYPE_STATES[side]
+    stable_type = state[0]
+
+    if raw_type == "lost":
+        state[3] += 1
+        state[1] = None
+        state[2] = 0
+        if (stable_type != "lost" and
+                state[3] >= LANE_TYPE_LOST_HOLD_FRAMES):
+            state[0] = "lost"
+        return state[0]
+
+    state[3] = 0
+    if raw_type == stable_type:
+        state[1] = None
+        state[2] = 0
+        return stable_type
+
+    if state[1] == raw_type:
+        state[2] += 1
+    else:
+        state[1] = raw_type
+        state[2] = 1
+
+    if state[2] >= LANE_TYPE_CONFIRM_FRAMES:
+        state[0] = raw_type
+        state[1] = None
+        state[2] = 0
+    return state[0]
+
+
+def lane_draw_boundary_marks(img, border, boundary_type,
+                             top_y, bottom_y):
+    """在原边界上用细黑虚线或连续细白线标注识别结果。"""
+    dash_cycle = LANE_DASH_DRAW_LENGTH_ROWS + LANE_DASH_DRAW_GAP_ROWS
+    color = (LANE_SOLID_MARK_GRAY if boundary_type == "solid" else
+             LANE_DASHED_MARK_GRAY)
+    for y in range(top_y, bottom_y + 1):
+        if boundary_type == "lost":
+            continue
+        if (boundary_type == "dashed" and
+                (y - top_y) % dash_cycle >= LANE_DASH_DRAW_LENGTH_ROWS):
+            continue
+        x = border[y]
+        if x is None:
+            continue
+        begin = max(0, x - LANE_BOUNDARY_MARK_HALF_WIDTH)
+        end = min(BIRD_W - 1, x + LANE_BOUNDARY_MARK_HALF_WIDTH)
+        for mark_x in range(begin, end + 1):
+            img.set_pixel(mark_x, y, color)
+
+
 def lane_process(img):
-    """执行与原程序相同的二值化、边界追踪和中心线计算。"""
+    """保留原二值化，增加实线/虚线扫描、补线和中心线计算。"""
+    global LANE_LAST_CLASSIFY_DEBUG
+
     lane_make_binary(img)
     if LANE_FILTER_ENABLE:
         lane_filter(img)
     lane_draw_black_frame(img)
 
     start_y = lane_start_y()
-    left_start, right_start = lane_start_points(img, start_y)
-    if left_start is None or right_start is None:
+    top_y = max(
+        1,
+        int((BIRD_FORWARD_DISTANCE_CM - GROUND_FAR_DISTANCE_CM) *
+            BIRD_PIXELS_PER_CM),
+    )
+    left_border, left_observed = lane_scan_boundary(
+        img, top_y, start_y, True)
+    right_border, right_observed = lane_scan_boundary(
+        img, top_y, start_y, False)
+
+    left_count = sum(
+        1 for y in range(top_y, start_y + 1) if left_observed[y])
+    right_count = sum(
+        1 for y in range(top_y, start_y + 1) if right_observed[y])
+
+    left_debug = lane_classify_boundary(
+        left_observed, top_y, start_y)
+    right_debug = lane_classify_boundary(
+        right_observed, top_y, start_y)
+    LANE_LAST_CLASSIFY_DEBUG = (left_debug, right_debug)
+    left_type = lane_stabilize_boundary_type(
+        "left", left_debug[0])
+    right_type = lane_stabilize_boundary_type(
+        "right", right_debug[0])
+
+    if (left_count < LANE_MIN_OBSERVED_ROWS or
+            right_count < LANE_MIN_OBSERVED_ROWS):
         return None
 
-    left_points, right_points, top_y = lane_trace_edges(img, left_start, right_start)
-    left_border = [LANE_BORDER_MIN] * BIRD_H
-    right_border = [LANE_BORDER_MAX] * BIRD_H
-    for x, y in left_points:
-        if 0 <= y < BIRD_H:
-            left_border[y] = x + 1
-    for x, y in right_points:
-        if 0 <= y < BIRD_H:
-            right_border[y] = x - 1
+    lane_fill_short_gaps(
+        left_border, left_observed, top_y, start_y)
+    lane_fill_short_gaps(
+        right_border, right_observed, top_y, start_y)
+
+    widths = []
+    for y in range(top_y, start_y + 1):
+        left = left_border[y]
+        right = right_border[y]
+        if left is not None and right is not None and right > left:
+            widths.append(right - left)
+    if not widths:
+        return None
+    nominal_width = lane_median(widths)
 
     centre_line = [0] * BIRD_H
-    for y in range(top_y, BIRD_H - 1):
-        centre_line[y] = (left_border[y] + right_border[y]) // 2
-    return top_y, centre_line
+    valid_rows = []
+    for y in range(top_y, start_y + 1):
+        left = left_border[y]
+        right = right_border[y]
+        if left is None and right is not None:
+            left = right - nominal_width
+            left_border[y] = left
+        elif right is None and left is not None:
+            right = left + nominal_width
+            right_border[y] = right
+        if left is None or right is None or right <= left:
+            continue
+        centre_line[y] = (left + right) // 2
+        valid_rows.append(y)
+
+    if not valid_rows or centre_line[start_y] == 0:
+        return None
+    top_y = valid_rows[0]
+    if LANE_SHOW_BOUNDARY_MARKS:
+        lane_draw_boundary_marks(
+            img, left_border, left_type, top_y, start_y)
+        lane_draw_boundary_marks(
+            img, right_border, right_type, top_y, start_y)
+    return top_y, centre_line, left_type, right_type
 
 
 def lane_start_y():
@@ -569,10 +1000,31 @@ def main():
                 del bird_rgb
 
                 result = lane_process(output_img)
+                left_debug, right_debug = LANE_LAST_CLASSIFY_DEBUG
+                left_raw, left_coverage, left_gaps, left_longest, left_span = (
+                    left_debug)
+                right_raw, right_coverage, right_gaps, right_longest, right_span = (
+                    right_debug)
                 if result is None:
-                    status = "俯视图未找到赛道"
+                    status = (
+                        "lane lost L=%s/%s C%d S%d G%d M%d "
+                        "R=%s/%s C%d S%d G%d M%d" % (
+                            LANE_TYPE_STATES["left"][0],
+                            left_raw,
+                            left_coverage,
+                            left_span,
+                            left_gaps,
+                            left_longest,
+                            LANE_TYPE_STATES["right"][0],
+                            right_raw,
+                            right_coverage,
+                            right_span,
+                            right_gaps,
+                            right_longest,
+                        )
+                    )
                 else:
-                    top_y, centre_line = result
+                    top_y, centre_line, left_type, right_type = result
                     start_y = lane_start_y()
                     error = centre_line[start_y] - BIRD_W // 2
                     steering_angle = steering_angle_from_centre_line(centre_line)
@@ -581,8 +1033,25 @@ def main():
                             if centre_line[y]:
                                 output_img.set_pixel(centre_line[y], y,
                                                     LANE_CENTER_LINE_GRAY)
-                    status = "bird lane center=%d error=%d" % (
-                        centre_line[start_y], error)
+                    status = (
+                        "L=%s/%s C%d S%d G%d M%d "
+                        "R=%s/%s C%d S%d G%d M%d center=%d error=%d" % (
+                            left_type,
+                            left_raw,
+                            left_coverage,
+                            left_span,
+                            left_gaps,
+                            left_longest,
+                            right_type,
+                            right_raw,
+                            right_coverage,
+                            right_span,
+                            right_gaps,
+                            right_longest,
+                            centre_line[start_y],
+                            error,
+                        )
+                    )
                 if SHOW_ALL_TRAJECTORIES:
                     draw_all_trajectories(output_img, steering_angle)
                 if SHOW_CAR_MODEL:
